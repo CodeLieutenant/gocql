@@ -2927,14 +2927,35 @@ type Scanner interface {
 	Err() error
 }
 
+// RawScanner is implemented by the Scanner that Iter.Scanner returns. It gives
+// the serialized bytes of the current row, with no expansion of a tuple column
+// and no copy.
+type RawScanner interface {
+	Scanner
+
+	// RawColumns returns the serialized value of each column of the current row,
+	// one element per column of Iter.Columns. A null column is a nil slice, and an
+	// empty value is a non-nil slice of length zero. The slices alias the response
+	// frame and the returned slice is reused. Both are valid until the next call of
+	// Next or Err, so copy what must outlive the row. RawColumns returns nil when
+	// there is no current row, which is before the first call of Next, after Next
+	// returned false, and after Err.
+	RawColumns() [][]byte
+}
+
+var _ RawScanner = (*iterScanner)(nil)
+
 type iterScanner struct {
 	iter  *Iter
 	cols  [][]byte
 	valid bool
+	// rowValid stays set after Scan, until the next Next or Err.
+	rowValid bool
 }
 
 func (is *iterScanner) Next() bool {
 	iter := is.iter
+	is.rowValid = false
 	if iter.err != nil {
 		iter.finalize(true)
 		return false
@@ -2969,6 +2990,7 @@ func (is *iterScanner) Next() bool {
 	}
 	iter.pos++
 	is.valid = true
+	is.rowValid = true
 
 	return true
 }
@@ -3026,11 +3048,19 @@ func (is *iterScanner) Scan(dest ...any) error {
 	return err
 }
 
+func (is *iterScanner) RawColumns() [][]byte {
+	if is.iter == nil || !is.rowValid {
+		return nil
+	}
+	return is.cols
+}
+
 func (is *iterScanner) Err() error {
 	iter := is.iter
 	is.iter = nil
 	is.cols = nil
 	is.valid = false
+	is.rowValid = false
 	return iter.Close()
 }
 

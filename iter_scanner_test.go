@@ -23,6 +23,7 @@
 package gocql
 
 import (
+	"bytes"
 	"context"
 	"testing"
 
@@ -122,5 +123,91 @@ func TestIterScannerColumnCountChangeAcrossPageTurn(t *testing.T) {
 	}
 	if d != 4 || e != 5 {
 		t.Fatalf("third row: got d=%d e=%d, want 4 and 5", d, e)
+	}
+}
+
+// TestIterScannerRawColumnsTuple checks that RawColumns keeps a null tuple, a
+// tuple of null elements and a tuple with a value apart, which Scan cannot do
+// because it expands a tuple into its elements and gives nil for both nulls.
+func TestIterScannerRawColumnsTuple(t *testing.T) {
+	intType := NativeType{typ: TypeInt, proto: 4}
+	tupleType := TupleTypeInfo{
+		NativeType: NativeType{typ: TypeTuple, proto: 4},
+		Elems:      []TypeInfo{intType, intType},
+	}
+	meta := resultMetadata{
+		columns: []ColumnInfo{
+			{Name: "t", TypeInfo: tupleType},
+			{Name: "i", TypeInfo: intType},
+		},
+		actualColCount: 3,
+	}
+
+	nullElem := []byte{0xff, 0xff, 0xff, 0xff}
+	allNull := append(append([]byte{}, nullElem...), nullElem...)
+	oneValue := append([]byte{0, 0, 0, 4, 0, 0, 0, 7}, nullElem...)
+	empty := []byte{}
+
+	rows := []struct {
+		name  string
+		tuple []byte
+		col   []byte
+	}{
+		{name: "null tuple", tuple: nil, col: []byte{0, 0, 0, 1}},
+		{name: "all elements null", tuple: allNull, col: nil},
+		{name: "one element set", tuple: oneValue, col: empty},
+	}
+
+	var data [][]byte
+	for _, r := range rows {
+		data = append(data, r.tuple, r.col)
+	}
+	iter := &Iter{meta: meta, framer: &mock.MockFramer{Data: data}, numRows: len(rows)}
+	defer iter.Close()
+
+	scanner := iter.Scanner()
+	raw, ok := scanner.(RawScanner)
+	if !ok {
+		t.Fatalf("Scanner returned %T, which is not a RawScanner", scanner)
+	}
+	if got := raw.RawColumns(); got != nil {
+		t.Fatalf("RawColumns before Next = %v, want nil", got)
+	}
+
+	for _, want := range rows {
+		if !raw.Next() {
+			t.Fatalf("%s: no row, err: %v", want.name, raw.Err())
+		}
+		cols := raw.RawColumns()
+		if len(cols) != 2 {
+			t.Fatalf("%s: got %d columns, want 2", want.name, len(cols))
+		}
+		if (cols[0] == nil) != (want.tuple == nil) || !bytes.Equal(cols[0], want.tuple) {
+			t.Errorf("%s: tuple = %v, want %v", want.name, cols[0], want.tuple)
+		}
+		if (cols[1] == nil) != (want.col == nil) || !bytes.Equal(cols[1], want.col) {
+			t.Errorf("%s: int = %#v, want %#v", want.name, cols[1], want.col)
+		}
+
+		var a, b, c *int32
+		if err := raw.Scan(&a, &b, &c); err != nil {
+			t.Fatalf("%s: Scan: %v", want.name, err)
+		}
+		if got := raw.RawColumns(); len(got) != 2 {
+			t.Errorf("%s: RawColumns after Scan = %v, want the row", want.name, got)
+		}
+	}
+
+	if raw.Next() {
+		t.Fatal("unexpected extra row")
+	}
+	if got := raw.RawColumns(); got != nil {
+		t.Fatalf("RawColumns after the last row = %v, want nil", got)
+	}
+	if err := raw.Err(); err != nil {
+		t.Fatalf("Err: %v", err)
+	}
+	if got := raw.RawColumns(); got != nil {
+		t.Fatalf("RawColumns after Err = %v, want nil", got)
 	}
 }
